@@ -47,6 +47,11 @@ enum MinecraftLoader: string implements HasIcon, HasLabel
     {
         $server->loadMissing('egg');
 
+        $eggName = strtolower((string) ($server->egg?->name ?? ''));
+        if (str_contains($eggName, 'travertine') || str_contains($eggName, 'flamecord') || str_contains($eggName, 'hexacord')) {
+            return self::fromEggName($eggName);
+        }
+
         $tags = $server->egg?->tags ?? [];
         if (is_string($tags)) {
             $tags = json_decode($tags, true) ?: [];
@@ -62,13 +67,20 @@ enum MinecraftLoader: string implements HasIcon, HasLabel
             return $loader;
         }
 
-        return self::fromEggName((string) ($server->egg?->name ?? ''));
+        return self::fromEggName($eggName);
     }
 
     /** @param string[] $tags */
     public static function fromTags(array $tags): ?MinecraftLoader
     {
         $tags = array_map(static fn ($tag) => strtolower(trim((string) $tag)), $tags);
+
+        if (in_array('travertine', $tags, true)) {
+            return self::Waterfall;
+        }
+        if (array_intersect($tags, ['flamecord', 'hexacord'])) {
+            return self::Bungeecord;
+        }
 
         foreach ([
             self::Velocity,
@@ -95,7 +107,8 @@ enum MinecraftLoader: string implements HasIcon, HasLabel
 
         return match (true) {
             str_contains($name, 'velocity') => self::Velocity,
-            str_contains($name, 'waterfall') => self::Waterfall,
+            str_contains($name, 'travertine'), str_contains($name, 'waterfall') => self::Waterfall,
+            str_contains($name, 'flamecord'), str_contains($name, 'hexacord'),
             str_contains($name, 'bungeecord'), str_contains($name, 'bungee') => self::Bungeecord,
             str_contains($name, 'folia') => self::Folia,
             str_contains($name, 'purpur') => self::Purpur,

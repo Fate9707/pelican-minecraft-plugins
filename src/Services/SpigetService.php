@@ -4,6 +4,7 @@ namespace FateFighter\MinecraftPlugins\Services;
 
 use App\Models\Server;
 use Carbon\Carbon;
+use FateFighter\MinecraftPlugins\Enums\MinecraftLoader;
 use Illuminate\Http\Client\Pool;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -13,7 +14,52 @@ class SpigetService
     private const API = 'https://api.spiget.org/v2';
     // Spiget's sparse fields selector is safest with top-level API fields;
     // requesting dotted nested fields can make search calls return errors.
-    private const RESOURCE_FIELDS = 'id,name,tag,description,author,downloads,releaseDate,updateDate,testedVersions,icon,premium,external';
+    private const RESOURCE_FIELDS = 'id,name,tag,description,author,downloads,releaseDate,updateDate,testedVersions,icon,premium,external,category';
+
+    /** @return array<int|string, string> */
+    public function getCategories(): array
+    {
+        return cache()->remember('spiget_categories:v2', now()->addHours(12), function (): array {
+            try {
+                $categories = [];
+                $pages = 1;
+                for ($page = 0; $page < $pages; $page++) {
+                    $response = Http::acceptJson()->timeout(5)->connectTimeout(3)->throw()
+                        ->get(self::API.'/categories', ['size' => 100, 'page' => $page]);
+                    $items = $response->json();
+                    if (!is_array($items) || $items === []) {
+                        break;
+                    }
+                    $categories = array_merge($categories, $items);
+                    $pages = max(1, (int) $response->header('X-Page-Count', 1));
+                }
+                $groups = [];
+                foreach (is_array($categories) ? $categories : [] as $category) {
+                    if (!is_array($category) || !isset($category['id'], $category['name']) || !ctype_digit((string) $category['id'])) {
+                        continue;
+                    }
+                    $name = trim((string) $category['name']);
+                    if ($name === '') {
+                        continue;
+                    }
+                    $key = strtolower($name);
+                    $groups[$key]['name'] ??= $name;
+                    $groups[$key]['ids'][(string) $category['id']] = true;
+                }
+                ksort($groups);
+                $result = [];
+                foreach ($groups as $group) {
+                    $ids = array_keys($group['ids']);
+                    sort($ids, SORT_NUMERIC);
+                    $result[implode(',', $ids)] = $group['name'];
+                }
+                return $result;
+            } catch (\Throwable $exception) {
+                report($exception);
+                return [];
+            }
+        });
+    }
 
     /** @return array<string, mixed>|null */
     public function findProjectByName(string $name): ?array
@@ -278,23 +324,34 @@ class SpigetService
     }
 
     /** @return array{hits: array<int, array<string, mixed>>, total_hits: int} */
-    public function getProjects(Server $server, int $page = 1, ?string $search = null): array
+    public function getProjects(Server $server, int $page = 1, ?string $search = null, ?string $gameVersion = 'server', string $sort = 'relevance', ?string $category = null, ?string $updatedDays = null): array
     {
-        $minecraftVersion = app(MinecraftModrinthService::class)->getMinecraftVersion($server);
-        if (!$minecraftVersion) {
-            return ['hits' => [], 'total_hits' => 0];
-        }
+        $minecraftVersion = MinecraftLoader::fromServer($server)?->isProxy() || $gameVersion === 'all'
+            ? null : ($gameVersion === 'server' || $gameVersion === null
+                ? app(MinecraftModrinthService::class)->getMinecraftVersion($server) : $gameVersion);
+        $sort = match ($sort) {
+            'updated' => '-updateDate',
+            'newest' => '-releaseDate',
+            default => '-downloads',
+        };
 
         $query = trim((string) $search);
-        $cacheSuffix = md5(json_encode([$minecraftVersion, $page, $query]));
-        $cacheKey = 'spiget_projects:v9:'.$cacheSuffix;
+        $category = $category !== null && preg_match('/^\d+(?:,\d+)*$/', $category) === 1 ? $category : null;
+        $updatedDays = in_array($updatedDays, ['30', '90', '365'], true) ? $updatedDays : null;
+        $cacheSuffix = md5(json_encode([$minecraftVersion, $page, $query, $sort, $category, $updatedDays, now()->toDateString()]));
+        $cacheKey = 'spiget_projects:v10:'.$cacheSuffix;
         $staleCacheKey = 'spiget_projects_stale:v3:'.$cacheSuffix;
 
-        return cache()->remember($cacheKey, now()->addMinutes(10), function () use ($minecraftVersion, $page, $query, $staleCacheKey) {
+        return cache()->remember($cacheKey, now()->addMinutes(10), function () use ($minecraftVersion, $page, $query, $sort, $category, $updatedDays, $staleCacheKey) {
             try {
-                $resources = $query === ''
-                    ? $this->getResourcesForVersion($minecraftVersion, $page)
-                    : $this->searchResourcesForVersion($query, $minecraftVersion, $page);
+                $resources = $category !== null || $updatedDays !== null || $query !== ''
+                    ? $this->getFilteredResources($query, $minecraftVersion, $page, $sort, $category, $updatedDays)
+                    : ($minecraftVersion === null
+                    ? $this->getUnrestrictedResources($query, $page, $sort)
+                    : ($query === ''
+                        ? $this->getResourcesForVersion($minecraftVersion, $page, $sort)
+                        : $this->searchResourcesForVersion($query, $minecraftVersion, $page, $sort)));
+                $resources['hits'] = collect($resources['hits'])->unique('id')->values()->all();
                 $resources['hits'] = $this->enrichResourceMetadata($resources['hits']);
 
                 $result = [
@@ -318,6 +375,97 @@ class SpigetService
         });
     }
 
+    /** @return array{hits: array<int, array<string, mixed>>, total_hits: int} */
+    private function getFilteredResources(string $query, ?string $minecraftVersion, int $page, string $sort, ?string $category, ?string $updatedDays): array
+    {
+        $key = 'spiget_filtered:v3:'.md5(json_encode([$query, $minecraftVersion, $sort, $category, $updatedDays, now()->toDateString()]));
+        $matches = cache()->remember($key, now()->addMinutes(10), function () use ($query, $minecraftVersion, $sort, $category, $updatedDays): array {
+            $categoryIds = $category !== null ? explode(',', $category) : [];
+            $endpoints = $query !== '' ? ['/search/resources/'.rawurlencode($query)]
+                : ($categoryIds !== [] ? array_map(fn (string $id) => '/categories/'.$id.'/resources', $categoryIds) : ['/resources']);
+            $since = $updatedDays !== null ? now()->startOfDay()->subDays((int) $updatedDays)->timestamp : null;
+            $matches = [];
+            foreach ($endpoints as $endpoint) {
+                $pages = 1;
+                $lastPageFingerprint = null;
+                for ($index = 0; $index < $pages; $index++) {
+                    $params = ['size' => 100, 'page' => $index, 'sort' => $since !== null ? '-updateDate' : $sort, 'fields' => self::RESOURCE_FIELDS];
+                    if ($query !== '') {
+                        $params['field'] = 'name';
+                    }
+                    $response = Http::acceptJson()->withUserAgent('pelican-minecraft-plugins')->timeout(10)->connectTimeout(5)
+                        ->throw()->get(self::API.$endpoint, $params);
+                    $pages = max(1, (int) $response->header('X-Page-Count', 1));
+                    $resources = $this->extractResources($response->json());
+                    $fingerprint = md5(json_encode(array_column($resources, 'id')));
+                    if ($fingerprint === $lastPageFingerprint) {
+                        break;
+                    }
+                    $lastPageFingerprint = $fingerprint;
+                    foreach ($resources as $resource) {
+                        $id = (string) ($resource['id'] ?? '');
+                        $resourceCategory = $resource['category'] ?? null;
+                        $categoryId = is_array($resourceCategory) ? ($resourceCategory['id'] ?? null) : $resourceCategory;
+                        if ($id === '' || ($categoryIds !== [] && $query !== '' && !in_array((string) $categoryId, $categoryIds, true))
+                            || !$this->versionMatches($minecraftVersion, $resource['testedVersions'] ?? [])) {
+                            continue;
+                        }
+                        if ($since !== null) {
+                            $date = $this->timestampToIso($resource['updateDate'] ?? $resource['releaseDate'] ?? null);
+                            if ($date === null || strtotime($date) < $since) {
+                                continue;
+                            }
+                        }
+                        $matches[$id] ??= $resource;
+                    }
+                    if ($since !== null && $resources !== []) {
+                        $last = end($resources);
+                        $lastDate = $this->timestampToIso($last['updateDate'] ?? $last['releaseDate'] ?? null);
+                        if ($lastDate !== null && strtotime($lastDate) < $since) {
+                            break;
+                        }
+                    }
+                }
+            }
+            $matches = array_values($matches);
+            $sortField = match ($sort) {
+                '-downloads' => 'downloads', '-releaseDate' => 'releaseDate', default => 'updateDate',
+            };
+            usort($matches, fn (array $a, array $b) => ($b[$sortField] ?? 0) <=> ($a[$sortField] ?? 0));
+            // Some resources appear under multiple IDs with the same author and title.
+            // Keep distinct authors' projects separate.
+            $seen = [];
+            return array_values(array_filter($matches, function (array $resource) use (&$seen): bool {
+                $author = $resource['author'] ?? null;
+                $authorId = is_array($author) ? ($author['id'] ?? null) : $author;
+                if (!is_numeric($authorId) || empty($resource['name'])) {
+                    return true;
+                }
+                $identity = strtolower(trim((string) $resource['name'])).':'.(string) $authorId;
+                if (isset($seen[$identity])) {
+                    return false;
+                }
+                $seen[$identity] = true;
+                return true;
+            }));
+        });
+
+        return ['hits' => array_slice($matches, max(0, $page - 1) * 20, 20), 'total_hits' => count($matches)];
+    }
+
+    /** @return array{hits: array<int, array<string, mixed>>, total_hits: int} */
+    private function getUnrestrictedResources(string $query, int $page, string $sort): array
+    {
+        $endpoint = $query === '' ? '/resources' : '/search/resources/'.rawurlencode($query);
+        $data = ['size' => 20, 'page' => max(0, $page - 1), 'sort' => $sort, 'fields' => self::RESOURCE_FIELDS];
+        if ($query !== '') {
+            $data['field'] = 'name';
+        }
+        $response = Http::acceptJson()->withUserAgent('pelican-minecraft-plugins')->timeout(10)->connectTimeout(5)
+            ->throw()->get(self::API.$endpoint, $data);
+        return ['hits' => $this->extractResources($response->json()), 'total_hits' => (int) $response->header('X-Total', 0)];
+    }
+
     /** @return array<int, array<string, mixed>> */
     public function getVersions(string $resourceId, Server $server): array
     {
@@ -327,9 +475,9 @@ class SpigetService
         }
 
         $minecraftVersion = app(MinecraftModrinthService::class)->getMinecraftVersion($server);
-        // Invalidate cached version entries created before Spiget's proxy
-        // download URL was added to older versions.
-        $cacheKey = "spiget_versions:v11:$resourceId:$minecraftVersion";
+        // Invalidate cached entries created before filenames are taken from
+        // Spiget's download response headers.
+        $cacheKey = "spiget_versions:v12:$resourceId:$minecraftVersion";
 
         return cache()->remember($cacheKey, now()->addMinutes(30), function () use ($resourceId, $minecraftVersion) {
             try {
@@ -362,7 +510,6 @@ class SpigetService
                 }
 
                 $normalized = [];
-                $hasLatestCdnDownload = false;
                 foreach ($versions as $version) {
                     if (!is_array($version) || !$this->versionMatches($minecraftVersion, $resource['testedVersions'] ?? [])) {
                         continue;
@@ -372,39 +519,20 @@ class SpigetService
                     $files = [];
                     if ($versionId !== '' && empty($resource['premium'])) {
                         $apiDownloadUrl = self::API.'/resources/'.$resourceId.'/versions/'.$versionId.'/download';
-                        $downloadUrl = $apiDownloadUrl;
-                        $fallbackUrl = null;
-
-                        // SpigotMC can return 403 to Wings' downloader. Try
-                        // Spiget's CDN for the newest compatible file first,
-                        // then use Spiget's proxy for older versions hosted on
-                        // SpigotMC. Keep the regular API URL as a fallback for
-                        // external resources or unavailable proxy downloads.
-                        if (!$hasLatestCdnDownload) {
-                            $downloadUrl = 'https://cdn.spiget.org/file/spiget-resources/'.$resourceId.'.jar';
-                            $fallbackUrl = $apiDownloadUrl;
-                            $hasLatestCdnDownload = true;
-                        } else {
-                            // The external flag is not reliable enough to
-                            // decide whether Wings can fetch historical files.
-                            // Route every older Spigot version through Spiget's
-                            // proxy from the panel.
-                            $downloadUrl = $apiDownloadUrl.'/proxy';
-                            $fallbackUrl = $apiDownloadUrl;
-                        }
+                        // Use Spiget's proxy so the panel can read the original
+                        // Content-Disposition filename. The standard endpoint
+                        // remains a fallback for unavailable proxy downloads.
+                        $downloadUrl = $apiDownloadUrl.'/proxy';
+                        $fallbackUrl = $apiDownloadUrl;
 
                         $file = [
                             'primary' => true,
                             'filename' => 'spigot-'.$resourceId.'-'.$versionId.'.jar',
                             'url' => $downloadUrl,
+                            'download_via_panel' => true,
+                            'use_response_filename' => true,
                         ];
-                        if ($fallbackUrl !== null) {
-                            $file['fallback_url'] = $fallbackUrl;
-                        }
-                        if (str_ends_with($downloadUrl, '/proxy')) {
-                            $file['download_via_panel'] = true;
-                        }
-
+                        $file['fallback_url'] = $fallbackUrl;
                         $files[] = $file;
                     }
 
@@ -430,7 +558,7 @@ class SpigetService
     }
 
     /** @return array{hits: array<int, array<string, mixed>>, total_hits: int} */
-    private function getResourcesForVersion(string $minecraftVersion, int $page): array
+    private function getResourcesForVersion(string $minecraftVersion, int $page, string $sort = '-downloads'): array
     {
         $versions = [$minecraftVersion];
         if (preg_match('/^(\d+\.\d+)\./', $minecraftVersion, $matches) === 1) {
@@ -443,7 +571,7 @@ class SpigetService
                 ->withUserAgent('pelican-minecraft-plugins')
                 ->timeout(10)
                 ->connectTimeout(5)
-                ->get($base, ['size' => 1, 'page' => 0, 'sort' => '-downloads', 'fields' => self::RESOURCE_FIELDS]);
+                ->get($base, ['size' => 1, 'page' => 0, 'sort' => $sort, 'fields' => self::RESOURCE_FIELDS]);
 
             if ($countResponse->status() === 404) {
                 continue;
@@ -460,7 +588,7 @@ class SpigetService
                 ->get($base, [
                     'size' => 20,
                     'page' => max(0, $page - 1),
-                    'sort' => '-downloads',
+                    'sort' => $sort,
                     'fields' => self::RESOURCE_FIELDS,
                 ]);
 
@@ -568,7 +696,7 @@ class SpigetService
     }
 
     /** @return array{hits: array<int, array<string, mixed>>, total_hits: int} */
-    private function searchResourcesForVersion(string $query, string $minecraftVersion, int $page): array
+    private function searchResourcesForVersion(string $query, string $minecraftVersion, int $page, string $sort = '-downloads'): array
     {
         $size = 100;
         $first = Http::acceptJson()
@@ -580,7 +708,7 @@ class SpigetService
                 'field' => 'name',
                 'size' => $size,
                 'page' => 0,
-                'sort' => '-downloads',
+                'sort' => $sort,
                 'fields' => self::RESOURCE_FIELDS,
             ]);
 
@@ -600,7 +728,7 @@ class SpigetService
                     'field' => 'name',
                     'size' => $size,
                     'page' => $currentPage,
-                    'sort' => '-downloads',
+                    'sort' => $sort,
                     'fields' => self::RESOURCE_FIELDS,
                 ]);
 
@@ -709,6 +837,8 @@ class SpigetService
 
         return [
             'project_id' => 'spigot:'.$id,
+            'category_id' => is_array($resource['category'] ?? null)
+                ? ($resource['category']['id'] ?? null) : ($resource['category'] ?? null),
             'slug' => str($title)->slug()->toString(),
             'title' => $title,
             'description' => $description,

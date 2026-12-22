@@ -4,9 +4,11 @@ namespace FateFighter\MinecraftPlugins;
 
 use App\Contracts\Plugins\HasPluginSettings;
 use App\Traits\EnvironmentWriterTrait;
+use FateFighter\MinecraftPlugins\Support\PluginSources;
 use BladeUI\Icons\Factory as BladeIconsFactory;
 use Filament\Contracts\Plugin;
 use Filament\Forms\Components\TextInput;
+use Filament\Forms\Components\Toggle;
 use Filament\Notifications\Notification;
 use Filament\Panel;
 
@@ -45,18 +47,24 @@ class MinecraftPlugins implements HasPluginSettings, Plugin
 
     public function getSettingsFormData(): array
     {
-        return [
+        $data = [
             'latest_minecraft_version' => config(
                 'pelican-minecraft-modrinth.latest_minecraft_version',
                 '1.21.11'
             ),
             'nav_sort' => env('MINECRAFT_MODRINTH_NAV_SORT', 11),
         ];
+
+        foreach (PluginSources::ENVIRONMENT_KEYS as $source => $key) {
+            $data['source_'.$source] = PluginSources::enabled($source);
+        }
+
+        return $data;
     }
 
     public function getSettingsForm(): array
     {
-        return [
+        $fields = [
             TextInput::make('latest_minecraft_version')
                 ->label(trans('pelican-minecraft-plugins::strings.settings.latest_minecraft_version'))
                 ->required()
@@ -71,14 +79,29 @@ class MinecraftPlugins implements HasPluginSettings, Plugin
                 ->numeric()
                 ->default(env('MINECRAFT_MODRINTH_NAV_SORT', 11)),
         ];
+
+        foreach (array_keys(PluginSources::ENVIRONMENT_KEYS) as $source) {
+            $fields[] = Toggle::make('source_'.$source)
+                ->label(ucfirst($source))
+                ->helperText(trans('pelican-minecraft-plugins::strings.settings.source_'.$source.'_helper'))
+                ->default(false);
+        }
+
+        return $fields;
     }
 
     public function saveSettings(array $data): void
     {
-        $this->writeToEnvironment([
+        $environment = [
             'LATEST_MINECRAFT_VERSION' => $data['latest_minecraft_version'],
             'MINECRAFT_MODRINTH_NAV_SORT' => $data['nav_sort'],
-        ]);
+        ];
+
+        foreach (PluginSources::ENVIRONMENT_KEYS as $source => $key) {
+            $environment[$key] = !empty($data['source_'.$source]) ? 'true' : 'false';
+        }
+
+        $this->writeToEnvironment($environment);
 
         Notification::make()
             ->title(trans('pelican-minecraft-plugins::strings.settings.settings_saved'))

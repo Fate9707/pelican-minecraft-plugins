@@ -13,7 +13,9 @@ use FateFighter\MinecraftPlugins\Enums\MinecraftLoader;
 use FateFighter\MinecraftPlugins\Enums\ModrinthProjectType;
 use FateFighter\MinecraftPlugins\Facades\MinecraftModrinth;
 use FateFighter\MinecraftPlugins\Services\HangarService;
+use FateFighter\MinecraftPlugins\Services\ProxyVersionService;
 use FateFighter\MinecraftPlugins\Services\SpigetService;
+use FateFighter\MinecraftPlugins\Support\PluginSources;
 use Exception;
 use Filament\Actions\Action;
 use Filament\Facades\Filament;
@@ -60,6 +62,67 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
 
     public string $source = 'modrinth';
 
+    public string $pluginCategory = '';
+
+    public string $pluginSort = 'relevance';
+
+    public string $installedSource = '';
+
+    public string $installedStatus = '';
+
+    public string $providerCategory = '';
+
+    public function updatedProviderCategory(): void
+    {
+        $this->setPage(1);
+    }
+
+    public string $proxyVersionOverride = '';
+
+    public function updatedProxyVersionOverride(): void
+    {
+        $this->setPage(1);
+    }
+
+    public array $pluginFilters = [
+        'updatedDays' => '',
+        'gameVersion' => 'server',
+    ];
+
+    public function updatedPluginFilters(): void
+    {
+        $this->setPage(1);
+    }
+
+    public function updatedInstalledStatus(): void
+    {
+        $this->setPage(1);
+    }
+
+    public function resetPluginFilters(): void
+    {
+        $this->reset('pluginFilters', 'pluginCategory', 'pluginSort', 'installedSource', 'installedStatus', 'proxyVersionOverride', 'providerCategory');
+        if ($this->source !== 'modrinth') {
+            $this->pluginSort = 'downloads';
+        }
+        $this->setPage(1);
+    }
+
+    public function updatedPluginCategory(): void
+    {
+        $this->setPage(1);
+    }
+
+    public function updatedPluginSort(): void
+    {
+        $this->setPage(1);
+    }
+
+    public function updatedInstalledSource(): void
+    {
+        $this->setPage(1);
+    }
+
     public bool $updatesOnly = false;
 
     public int $availableUpdatesCount = 0;
@@ -70,7 +133,7 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
     public array $availableUpdateProjectIds = [];
 
     protected $queryString = [
-        'source' => ['except' => 'modrinth'],
+        'source' => ['except' => ''],
     ];
 
     protected static string|\BackedEnum|null $navigationIcon = 'tabler-packages';
@@ -131,22 +194,36 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
 
     public function mount(): void
     {
-        if (!in_array($this->source, ['modrinth', 'hangar', 'spigot'], true)
-            || static::detectProjectType(Filament::getTenant()) !== ModrinthProjectType::Plugin) {
-            $this->source = 'modrinth';
+        $server = Filament::getTenant();
+        $loader = MinecraftLoader::fromServer($server);
+        $enabledSources = static::enabledSources($server);
+        $preferred = !request()->has('source') && in_array($loader, [MinecraftLoader::Velocity, MinecraftLoader::Waterfall], true)
+            ? 'hangar' : $this->source;
+        $this->source = in_array($preferred, $enabledSources, true) ? $preferred : ($enabledSources[0] ?? '');
+        if ($this->source !== 'modrinth') {
+            $this->pluginSort = 'downloads';
         }
 
         $this->loadDefaultActiveTab();
     }
 
+    /** @return array<int, string> */
+    protected static function enabledSources(Server $server): array
+    {
+        return static::detectProjectType($server) === ModrinthProjectType::Plugin
+            ? PluginSources::allEnabled() : ['modrinth'];
+    }
+
     public function switchSource(string $source): void
     {
-        if (!in_array($source, ['modrinth', 'hangar', 'spigot'], true)
+        if (!in_array($source, static::enabledSources(Filament::getTenant()), true)
             || static::detectProjectType(Filament::getTenant()) !== ModrinthProjectType::Plugin) {
             return;
         }
 
         $this->source = $source;
+        $this->providerCategory = '';
+        $this->pluginSort = $source === 'modrinth' ? 'relevance' : 'downloads';
         $this->activeTab = 'all';
         $this->updatesOnly = false;
         $this->versionsCache = [];
@@ -319,7 +396,11 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
     private function getProviderVersions(string $projectId, Server $server, bool $forSourceDetection = false): array
     {
         if (str_starts_with($projectId, 'hangar:')) {
-            return app(HangarService::class)->getVersions(substr($projectId, 7), $server);
+            $loader = MinecraftLoader::fromServer($server);
+            $proxyVersion = app(ProxyVersionService::class)->isNativeHangarProxy($server, $loader)
+                ? (trim($this->proxyVersionOverride) ?: $this->getDisplayVersion($server, $loader)) : null;
+
+            return app(HangarService::class)->getVersions(substr($projectId, 7), $server, null, $proxyVersion);
         }
 
         if (str_starts_with($projectId, 'spigot:')) {
@@ -937,6 +1018,31 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
         return $fallback;
     }
 
+    private function filenameFromContentDisposition(?string $contentDisposition): ?string
+    {
+        if (!is_string($contentDisposition) || $contentDisposition === '') {
+            return null;
+        }
+
+        if (preg_match("/filename\\*\\s*=\\s*UTF-8''([^;]+)/i", $contentDisposition, $matches) === 1) {
+            $filename = rawurldecode(trim($matches[1], " \t\"'"));
+        } elseif (preg_match('/filename\\s*=\\s*(?:"([^"]+)"|([^;]+))/i', $contentDisposition, $matches) === 1) {
+            $filename = trim($matches[1] !== '' ? $matches[1] : $matches[2], " \t\"'");
+        } else {
+            return null;
+        }
+
+        if ($filename === '' || !str_ends_with(strtolower($filename), '.jar')) {
+            return null;
+        }
+
+        try {
+            return $this->validateFilename($filename);
+        } catch (Exception) {
+            return null;
+        }
+    }
+
     /**
      * @throws Exception
      */
@@ -978,12 +1084,31 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
 
         try {
             if (!empty($primaryFile['download_via_panel'])) {
-                $response = Http::withUserAgent('pelican-minecraft-plugins')
-                    ->timeout(120)
-                    ->connectTimeout(10)
-                    ->get($primaryFile['url'])
-                    ->throw();
+                try {
+                    $response = Http::withUserAgent('pelican-minecraft-plugins')
+                        ->timeout(120)
+                        ->connectTimeout(10)
+                        ->get($primaryFile['url'])
+                        ->throw();
+                } catch (\Throwable $downloadException) {
+                    $fallbackUrl = $primaryFile['fallback_url'] ?? null;
+                    if (!is_string($fallbackUrl) || $fallbackUrl === '') {
+                        throw $downloadException;
+                    }
+
+                    $response = Http::withUserAgent('pelican-minecraft-plugins')
+                        ->timeout(120)
+                        ->connectTimeout(10)
+                        ->get($fallbackUrl)
+                        ->throw();
+                }
                 $contents = $response->body();
+                if (!empty($primaryFile['use_response_filename'])) {
+                    $responseFilename = $this->filenameFromContentDisposition($response->header('Content-Disposition'));
+                    if ($responseFilename !== null) {
+                        $safeNewFilename = $this->validateFilename($responseFilename);
+                    }
+                }
 
                 if (!str_starts_with($contents, "PK\x03\x04")) {
                     throw new Exception('Spiget did not return a valid plugin archive for this version');
@@ -1371,6 +1496,10 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
                 /** @var Server $server */
                 $server = Filament::getTenant();
 
+                if ($this->activeTab !== 'installed' && !in_array($this->source, static::enabledSources($server), true)) {
+                    return new LengthAwarePaginator([], 0, 20, $page);
+                }
+
                 if ($this->activeTab === 'installed') {
                     $perPage = 20;
                     $installedPlugins = $this->getInstalledPluginsMetadata();
@@ -1554,6 +1683,21 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
 
                     usort($projects, fn (array $left, array $right) => strcasecmp((string) ($left['title'] ?? ''), (string) ($right['title'] ?? '')));
 
+                    if (in_array($this->installedSource, ['modrinth', 'hangar', 'spigot', 'unknown'], true)) {
+                        $projects = array_values(array_filter($projects, fn (array $project): bool =>
+                            ($project['provider'] ?? 'unknown') === $this->installedSource
+                        ));
+                    }
+
+                    if (!$this->updatesOnly && in_array($this->installedStatus, ['update', 'no_update'], true)) {
+                        $this->getAvailableUpdatesCount();
+                        $projects = array_values(array_filter($projects, function (array $project): bool {
+                            $hasUpdate = in_array((string) ($project['project_id'] ?? ''), $this->availableUpdateProjectIds, true);
+
+                            return $this->installedStatus === 'update' ? $hasUpdate : !$hasUpdate;
+                        }));
+                    }
+
                     if ($this->updatesOnly) {
                         $projects = array_values(array_filter(
                             $projects,
@@ -1605,10 +1749,56 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
                     return new LengthAwarePaginator($pagedProjects, $totalCount, $perPage, $page);
                 } else {
                     $response = match ($this->source) {
-                        'hangar' => app(HangarService::class)->getProjects($server, $page, $search),
-                        'spigot' => app(SpigetService::class)->getProjects($server, $page, $search),
-                        default => MinecraftModrinth::getModrinthProjects($server, $page, $search, static::detectProjectType($server)),
+                        'hangar' => app(HangarService::class)->getProjects(
+                            $server, $page, $search, $this->pluginFilters['gameVersion'] ?? 'server',
+                            $this->pluginSort, $this->providerCategory !== '' ? $this->providerCategory : null,
+                            $this->pluginFilters['updatedDays'] ?? null
+                        ),
+                        'spigot' => app(SpigetService::class)->getProjects(
+                            $server, $page, $search, $this->pluginFilters['gameVersion'] ?? 'server', $this->pluginSort,
+                            $this->providerCategory !== '' ? $this->providerCategory : null,
+                            $this->pluginFilters['updatedDays'] ?? null
+                        ),
+                        default => MinecraftModrinth::getModrinthProjects(
+                            $server, $page, $search, static::detectProjectType($server),
+                            $this->pluginCategory !== '' ? $this->pluginCategory : null, $this->pluginSort,
+                            array_merge($this->pluginFilters, MinecraftLoader::fromServer($server)?->isProxy() ? ['gameVersion' => 'all'] : [])
+                        ),
                     };
+                    $loader = MinecraftLoader::fromServer($server);
+                    if ($this->source === 'hangar' && app(ProxyVersionService::class)->isNativeHangarProxy($server, $loader)) {
+                        $proxyVersion = trim($this->proxyVersionOverride) ?: $this->getDisplayVersion($server, $loader);
+                        if ($proxyVersion !== null) {
+                            $hangar = app(HangarService::class);
+                            $compatibilities = $hangar->getPlatformCompatibilities(
+                                array_values(array_filter(array_column($response['hits'], 'slug'), 'is_string')),
+                                $server, $proxyVersion
+                            );
+                            $hits = [];
+                            foreach ($response['hits'] as $project) {
+                                $slug = (string) ($project['slug'] ?? '');
+                                $compatibility = $compatibilities[$slug] ?? null;
+                                if ($compatibility !== false) {
+                                    $project['proxy_compatibility'] = $compatibility;
+                                    $hits[] = $project;
+                                }
+                            }
+                            $response['hits'] = $hits;
+                        }
+                    }
+                    if ($this->source === 'hangar' && $this->providerCategory === '' && !$loader?->isProxy()) {
+                        $selected = $this->pluginFilters['gameVersion'] ?? 'server';
+                        $version = $selected === 'server' ? MinecraftModrinth::getMinecraftVersion($server) : $selected;
+                        if ($version !== null && $version !== 'all') {
+                            $compatibilities = app(HangarService::class)->getPlatformCompatibilities(
+                                array_values(array_filter(array_column($response['hits'], 'slug'), 'is_string')),
+                                $server, $version, false
+                            );
+                            $response['hits'] = array_values(array_filter($response['hits'],
+                                fn (array $project): bool => ($compatibilities[$project['slug'] ?? ''] ?? null) !== false
+                            ));
+                        }
+                    }
                     return new LengthAwarePaginator($response['hits'], $response['total_hits'], 20, $page);
                 }
             })
@@ -1625,6 +1815,9 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
                             ->weight('bold')
                             ->searchable()
                             ->description(function (array $record): ?string {
+                                if (array_key_exists('proxy_compatibility', $record) && $record['proxy_compatibility'] === null) {
+                                    return trans('pelican-minecraft-plugins::strings.filters.proxy_unknown');
+                                }
                                 if ($record['not_on_modrinth'] ?? false) {
                                     return trans($record['unknown_source'] ?? false
                                         ? 'pelican-minecraft-plugins::strings.badges.unknown_source'
@@ -2102,6 +2295,64 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
             ]);
     }
 
+    private function getDisplayVersion(Server $server, ?MinecraftLoader $loader): ?string
+    {
+        $configured = MinecraftModrinth::getServerDisplayVersion($server, $loader);
+        if (!$loader?->isProxy() || ($configured !== null && strtolower($configured) !== 'latest')) {
+            return $configured;
+        }
+
+        try {
+            $jar = $server->variables()->whereIn('env_variable', ['SERVER_JARFILE', 'SERVER_JAR_FILE'])
+                ->first()?->server_value;
+            $fileRepository = app(DaemonFileRepository::class);
+            $files = $fileRepository->setServer($server)->getDirectory('/');
+            $candidates = collect($files)->filter(function (array $file) use ($jar, $loader): bool {
+                $name = (string) ($file['name'] ?? '');
+                if (!str_ends_with(strtolower($name), '.jar')) {
+                    return false;
+                }
+
+                if (is_string($jar) && trim($jar) !== '') {
+                    return $name === trim($jar);
+                }
+
+                return str_contains(strtolower($name), $loader->value);
+            })->values();
+            if ($candidates->count() !== 1) {
+                return $configured;
+            }
+
+            $file = $candidates->first();
+            $name = (string) $file['name'];
+            $key = 'proxy_display_version:v1:'.$server->id.':'.sha1(serialize([$name, $file['size'] ?? null, $file['modified_at'] ?? null]));
+
+            $version = Cache::remember($key, now()->addMinutes(30), function () use ($server, $name): string {
+                $contents = $this->downloadPluginJar($server, $name);
+                if ($contents === null) {
+                    return '';
+                }
+
+                $manifest = $this->readZipEntry($contents, 'META-INF/MANIFEST.MF');
+                if ($manifest !== null) {
+                    // JAR manifest values can continue on a line beginning with a space.
+                    $manifest = preg_replace('/\r?\n /', '', $manifest) ?? $manifest;
+                    if (preg_match('/^Implementation-Version:[\t ]*([^\r\n]+)\r?$/mi', $manifest, $matches) === 1) {
+                        return trim($matches[1]);
+                    }
+                }
+
+                return '';
+            });
+
+            return $version !== '' ? $version : $configured;
+        } catch (\Throwable $exception) {
+            report($exception);
+
+            return $configured;
+        }
+    }
+
     public function content(Schema $schema): Schema
     {
         /** @var Server $server */
@@ -2109,7 +2360,7 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
 
         $type = static::detectProjectType($server);
         $loader = MinecraftLoader::fromServer($server);
-        $minecraftVersion = MinecraftModrinth::getMinecraftVersion($server);
+        $minecraftVersion = $this->getDisplayVersion($server, $loader);
         $serverCondition = null;
 
         try {
@@ -2125,8 +2376,8 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
             ? $serverCondition->value
             : (is_string($serverCondition) ? $serverCondition : null);
         $serverStatus = match (strtolower((string) $serverStatusValue)) {
-            'running' => 'Online',
-            'offline', 'missing' => 'Offline',
+            'running', 'online' => trans('pelican-minecraft-plugins::strings.page.online'),
+            'offline', 'missing' => trans('pelican-minecraft-plugins::strings.page.offline'),
             default => is_object($serverCondition) && method_exists($serverCondition, 'getLabel')
                 ? $serverCondition->getLabel()
                 : trans('pelican-minecraft-plugins::strings.page.unknown'),
@@ -2160,6 +2411,12 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
             report($exception);
         }
 
+        $enabledSources = static::enabledSources($server);
+        $proxyService = app(ProxyVersionService::class);
+        $proxyName = $this->activeTab === 'all' && $this->source !== '' && $loader?->isProxy()
+            ? $proxyService->identify($server, $loader) : null;
+        $proxyCatalog = $proxyName !== null ? $proxyService->getVersions($proxyName) : ['versions' => [], 'complete' => false];
+
         $managerViewData = [
             'server' => $server,
             'type' => $type,
@@ -2169,10 +2426,25 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
             'availableUpdatesCount' => $availableUpdatesCount,
             'activeTab' => $this->activeTab,
             'source' => $this->source,
+            'enabledSources' => $enabledSources,
             'updatesOnly' => $this->updatesOnly,
             'serverStatus' => $serverStatus,
             'serverOnline' => $serverOnline,
             'serverStatusTone' => $serverStatusTone,
+            'proxyDetectedVersion' => $loader?->isProxy() ? $minecraftVersion : null,
+            'proxyVersionOverride' => $this->proxyVersionOverride,
+            'proxyVersions' => $proxyCatalog['versions'],
+            'pluginCategories' => $this->activeTab === 'all' && $this->source === 'modrinth'
+                ? MinecraftModrinth::getPluginCategories() : [],
+            'gameVersions' => $this->activeTab === 'all' && !$loader?->isProxy()
+                ? MinecraftModrinth::getMinecraftVersions() : [],
+            'providerCategories' => $this->activeTab !== 'all' ? [] : match ($this->source) {
+                'hangar' => ['admin_tools' => 'Admin Tools', 'chat' => 'Chat', 'dev_tools' => 'Developer Tools', 'economy' => 'Economy',
+                    'gameplay' => 'Gameplay', 'games' => 'Games', 'protection' => 'Protection', 'role_playing' => 'Role Playing',
+                    'world_management' => 'World Management', 'misc' => 'Miscellaneous'],
+                'spigot' => app(SpigetService::class)->getCategories(),
+                default => [],
+            },
         ];
 
         return $schema
@@ -2186,9 +2458,10 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
                 Grid::make(['default' => 1, 'md' => 3])
                     ->schema([
                         Section::make('Modrinth')
-                            ->description('Plugins and mods')
+                            ->description(trans('pelican-minecraft-plugins::strings.page.modrinth_description'))
                             ->icon('mcbrand-modrinth')
                             ->iconColor('success')
+                            ->visible(in_array('modrinth', $enabledSources, true))
                             ->headerActions($this->source === 'modrinth' ? [
                                 Action::make('active_modrinth_source')
                                     ->label(trans('pelican-minecraft-plugins::strings.page.source_selected'))
@@ -2202,7 +2475,8 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
                                 'class' => 'cursor-pointer',
                             ]),
                         Section::make(new HtmlString('<span class="inline-flex items-center gap-2"><img src="https://hangar.papermc.io/_nuxt/hangar-logo.DNKyJEtq.svg" alt="" width="24" height="24" class="size-6 shrink-0 object-contain">Hangar</span>'))
-                            ->description('Paper / Velocity plugins')
+                            ->visible(in_array('hangar', $enabledSources, true))
+                            ->description(trans('pelican-minecraft-plugins::strings.page.hangar_description'))
                             ->headerActions($this->source === 'hangar' ? [
                                 Action::make('active_hangar_source')
                                     ->label(trans('pelican-minecraft-plugins::strings.page.source_selected'))
@@ -2216,7 +2490,8 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
                                 'class' => 'cursor-pointer',
                             ]),
                         Section::make(new HtmlString('<span class="inline-flex items-center gap-2"><img src="https://www.spigotmc.org/favicon.ico" alt="" width="24" height="24" class="size-6 shrink-0 object-contain">Spigot</span>'))
-                            ->description('Classic plugins')
+                            ->visible(in_array('spigot', $enabledSources, true))
+                            ->description(trans('pelican-minecraft-plugins::strings.page.spigot_description'))
                             ->headerActions($this->source === 'spigot' ? [
                                 Action::make('active_spigot_source')
                                     ->label(trans('pelican-minecraft-plugins::strings.page.source_selected'))
@@ -2230,10 +2505,11 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
                                 'class' => 'cursor-pointer',
                             ]),
                     ])
-                    ->visible(static::detectProjectType($server) === ModrinthProjectType::Plugin)
+                    ->visible(static::detectProjectType($server) === ModrinthProjectType::Plugin && $enabledSources !== [])
                     ->columnSpanFull(),
-                View::make('pelican-minecraft-plugins::filament.server.plugin-manager-filters')
+                View::make('pelican-minecraft-plugins::filament.server.plugin-list-filters')
                     ->viewData($managerViewData)
+                    ->visible($this->activeTab === 'installed' || ($this->activeTab === 'all' && $enabledSources !== []))
                     ->columnSpanFull(),
                 Grid::make(['default' => 1, 'xl' => 3])
                     ->schema([
@@ -2245,14 +2521,14 @@ class MinecraftModrinthProjectPage extends Page implements HasTable
                                     ->icon('tabler-server-2')
                                     ->schema([
                                         TextEntry::make('server_name')
-                                            ->label('')
+                                            ->label(trans('pelican-minecraft-plugins::strings.page.server_name'))
                                             ->state($server->name)
                                             ->weight('bold'),
                                         TextEntry::make('server_type')
-                                            ->label('')
+                                            ->label(trans('pelican-minecraft-plugins::strings.page.server_type'))
                                             ->state(($loader?->getLabel() ?? trans('pelican-minecraft-plugins::strings.page.unknown')).' · '.($minecraftVersion ?? trans('pelican-minecraft-plugins::strings.page.unknown'))),
                                         TextEntry::make('server_status')
-                                            ->label('')
+                                            ->label(trans('pelican-minecraft-plugins::strings.page.server_status'))
                                             ->state($serverStatus)
                                             ->badge()
                                             ->color(match ($serverStatusTone) {

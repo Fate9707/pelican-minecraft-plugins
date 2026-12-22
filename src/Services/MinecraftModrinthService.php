@@ -12,6 +12,91 @@ use Illuminate\Support\Facades\Http;
 
 class MinecraftModrinthService
 {
+    /** @return array<int, string> */
+    public function getMinecraftVersions(): array
+    {
+        return Cache::remember('modrinth_game_versions:stable_oldest_first:v2', now()->addHours(12), function (): array {
+            try {
+                $versions = Http::asJson()->timeout(5)->connectTimeout(5)->throw()
+                    ->get('https://api.modrinth.com/v2/tag/game_version')->json();
+
+                return collect(is_array($versions) ? $versions : [])
+                    ->filter(fn ($entry) => is_array($entry)
+                        && ($entry['version_type'] ?? '') === 'release'
+                        && is_string($entry['version'] ?? null)
+                        && is_string($entry['date'] ?? null)
+                        && preg_match('/snapshot|pre[\s_-]*release|(?:^|[\s._+-])(?:pre|rc)(?:[\s._+-]*\d|$)/i', $entry['version']) !== 1)
+                    ->sortBy('date')->pluck('version')->unique()->values()->all();
+            } catch (\Throwable $exception) {
+                report($exception);
+
+                return [];
+            }
+        });
+    }
+
+    /** @return array<int, string> */
+    public function getPluginCategories(): array
+    {
+        return Cache::remember('modrinth_plugin_categories:v1', now()->addHours(6), function (): array {
+            try {
+                $categories = Http::asJson()->timeout(5)->connectTimeout(5)->throw()
+                    ->get('https://api.modrinth.com/v2/tag/category')->json();
+
+                return collect(is_array($categories) ? $categories : [])
+                    ->filter(fn ($category) => is_array($category) && ($category['project_type'] ?? '') === 'plugin'
+                        && is_string($category['name'] ?? null))
+                    ->pluck('name')->unique()->sort()->values()->all();
+            } catch (\Throwable $exception) {
+                report($exception);
+
+                return [];
+            }
+        });
+    }
+
+    public function getServerDisplayVersion(Server $server, ?MinecraftLoader $loader): ?string
+    {
+        if (!$loader?->isProxy()) {
+            return $this->getMinecraftVersion($server);
+        }
+
+        $versionVariables = match ($loader) {
+            MinecraftLoader::Velocity => ['VELOCITY_VERSION'],
+            MinecraftLoader::Waterfall => ['WATERFALL_VERSION'],
+            MinecraftLoader::Bungeecord => ['BUNGEECORD_VERSION', 'BUNGEE_VERSION'],
+            default => [],
+        };
+        $versionVariables = array_merge($versionVariables, ['PROXY_VERSION', 'SERVER_VERSION']);
+        $variables = $server->variables()
+            ->whereIn('env_variable', array_merge($versionVariables, ['SERVER_JARFILE', 'SERVER_JAR_FILE']))
+            ->get()
+            ->keyBy('env_variable');
+
+        foreach ($versionVariables as $name) {
+            $value = trim((string) ($variables->get($name)?->server_value ?? ''));
+            if ($value !== '' && !in_array(strtolower($value), ['unknown', 'null'], true)) {
+                return $value;
+            }
+        }
+
+        // Some eggs only expose the executable filename, such as velocity-3.4.0-SNAPSHOT.jar.
+        $names = match ($loader) {
+            MinecraftLoader::Velocity => 'velocity',
+            MinecraftLoader::Waterfall => 'waterfall',
+            MinecraftLoader::Bungeecord => 'bungeecord|bungee',
+            default => '',
+        };
+        foreach (['SERVER_JARFILE', 'SERVER_JAR_FILE'] as $name) {
+            $filename = basename(str_replace('\\', '/', (string) ($variables->get($name)?->server_value ?? '')));
+            if (preg_match('/^(?:'.$names.')[-_ ](\d[^\/]*?)\.jar$/i', $filename, $matches) === 1) {
+                return $matches[1];
+            }
+        }
+
+        return null;
+    }
+
     public function getMinecraftVersion(Server $server): ?string
     {
         $version = $server->variables()->where(fn ($builder) => $builder->where('env_variable', 'MINECRAFT_VERSION')->orWhere('env_variable', 'MC_VERSION'))->first()?->server_value;
@@ -24,7 +109,7 @@ class MinecraftModrinthService
     }
 
     /** @return array{hits: array<int, array<string, mixed>>, total_hits: int} */
-    public function getModrinthProjects(Server $server, int $page = 1, ?string $search = null, ?ModrinthProjectType $type = null): array
+    public function getModrinthProjects(Server $server, int $page = 1, ?string $search = null, ?ModrinthProjectType $type = null, ?string $category = null, string $sort = 'relevance', array $filters = []): array
     {
         $type ??= ModrinthProjectType::fromServer($server);
 
@@ -43,25 +128,37 @@ class MinecraftModrinthService
         // Proxy software has its own version scheme. Do not filter proxy
         // plugins by the backend Minecraft version or a configured default.
         $loader = MinecraftLoader::fromServer($server);
-        $minecraftVersion = $loader?->isProxy() ? null : $this->getMinecraftVersion($server);
+        $selectedVersion = $filters['gameVersion'] ?? 'server';
+        $minecraftVersion = match (true) {
+            $selectedVersion === 'all' => null,
+            $selectedVersion === 'server' => $loader?->isProxy() ? null : $this->getMinecraftVersion($server),
+            is_string($selectedVersion) && preg_match('/^[a-zA-Z0-9._+ \-]{1,100}$/', $selectedVersion) === 1 => $selectedVersion,
+            default => null,
+        };
 
-        if (!$minecraftLoader) {
-            // Keep discovery usable even when the egg does not expose its loader.
-            // Installation/version selection still needs a detected loader.
-            $facets = "[[\"versions:$minecraftVersion\"],[\"{$projectTypeFacet}:{$projectType}\"]]";
-        } elseif ($minecraftVersion !== null) {
-            $facets = "[[\"categories:$minecraftLoader\"],[\"versions:$minecraftVersion\"],[\"{$projectTypeFacet}:{$projectType}\"]]";
-        } else {
-            $facets = "[[\"categories:$minecraftLoader\"],[\"{$projectTypeFacet}:{$projectType}\"]]";
+        $facetList = [[$projectTypeFacet.':'.$projectType]];
+        if ($minecraftLoader) {
+            $facetList[] = ['categories:'.$minecraftLoader];
         }
-
+        if ($minecraftVersion !== null) {
+            $facetList[] = ['versions:'.$minecraftVersion];
+        }
+        if ($category !== null && preg_match('/^[a-z0-9_-]+$/', $category) === 1) {
+            $facetList[] = ['categories:'.$category];
+        }
+        if (in_array($filters['updatedDays'] ?? '', ['30', '90', '365'], true)) {
+            $since = now()->startOfDay()->subDays((int) $filters['updatedDays'])->timestamp;
+            $facetList[] = ['modified_timestamp>='.$since];
+        }
+        $sort = in_array($sort, ['relevance', 'downloads', 'updated', 'newest'], true) ? $sort : 'relevance';
         $data = [
             'offset' => ($page - 1) * 20,
             'limit' => 20,
-            'facets' => $facets,
+            'facets' => json_encode($facetList),
+            'index' => $sort,
         ];
 
-        $key = "modrinth_projects:v2:{$projectType}:$minecraftVersion:" . ($minecraftLoader ?? 'unknown') . ":$page";
+        $key = 'modrinth_projects:v3:'.md5(json_encode([$data, $projectType, $minecraftLoader, $minecraftVersion]));
 
         if ($search) {
             $data['query'] = $search;

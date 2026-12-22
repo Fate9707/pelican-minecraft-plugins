@@ -27,3 +27,8 @@
         </x-filament::tabs.item>
     </x-filament::tabs>
 </nav>
+@if ($activeTab === 'all' && $enabledSources === [])
+    <p class="text-sm text-gray-500 dark:text-gray-400">
+        {{ trans('pelican-minecraft-plugins::strings.page.no_sources_enabled') }}
+    </p>
+@endif
